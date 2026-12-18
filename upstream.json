@@ -4,8 +4,8 @@
   "module_name": "Qwen3-TTS 语音合成",
   "module_version": "1.1.0",
   "adapted_from": "https://github.com/PegionFish/EntryPoint",
-  "entrypoint_commit": "d74d40f1",
-  "synced_at": "2026-08-26",
+  "entrypoint_commit": "ed280bcc",
+  "synced_at": "2026-12-18",
   "models": [
     "qwen3-tts-0.6b",
     "qwen3-tts-12hz-1.7b-base-clone",

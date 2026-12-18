@@ -33,16 +33,21 @@ cuda = { CUDA_VISIBLE_DEVICES = "{device_index}" }
 # 旧 repo_id "Qwen/Qwen3-TTS-{1.7B,0.6B}" 均返回 record not found）。
 [[models]]
 id = "1.7b"
+capabilities = ["synthesize", "custom_voice"]
 name = "Qwen3-TTS 1.7B (高质量)"
 source = "modelscope"
 repo_id = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 target_dir = "qwen3-tts-1.7b"
 size_estimate_mb = 4500
-default = true
 
+# default 放 0.6b：开箱即可用（synthesize 的通用合成路径实测正确出音频；
+# 1.7b 权重体积大且常缺省下载，回退到 clone 系变体时 synthesize 行为
+# 不符（只回显输入文本），故轻量通用变体为缺省）。
 [[models]]
 id = "0.6b"
+capabilities = ["synthesize", "custom_voice"]
 name = "Qwen3-TTS 0.6B (轻量)"
+default = true
 source = "modelscope"
 repo_id = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
 target_dir = "qwen3-tts-0.6b"
@@ -52,6 +57,7 @@ size_estimate_mb = 2500
 #    /home/bob/AI_Applications/Qwen3TTS/models/Qwen3-TTS-12Hz-1.7B-* 到对应 target_dir） ───
 [[models]]
 id = "tts-voice-design"
+capabilities = ["synthesize"]
 name = "Qwen3-TTS 1.7B VoiceDesign"
 source = "modelscope"
 repo_id = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
@@ -61,6 +67,7 @@ vram_estimate_mb = 8000
 
 [[models]]
 id = "tts-base-clone"
+capabilities = ["clone_voice"]
 name = "Qwen3-TTS 1.7B Base(克隆)"
 source = "modelscope"
 repo_id = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
@@ -70,6 +77,7 @@ vram_estimate_mb = 8000
 
 [[models]]
 id = "tts-custom-voice"
+capabilities = ["synthesize", "custom_voice"]
 name = "Qwen3-TTS 1.7B CustomVoice"
 source = "modelscope"
 repo_id = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
@@ -85,6 +93,8 @@ ready_timeout_secs = 120
 # ─── synthesize（保留兼容 + A1 扩展）：text + language(11 枚举) + instruct ───
 [[interface.capabilities]]
 name = "synthesize"
+extension = "audio.synthesize"
+model_override = true
 description = "文本转语音（VoiceDesign 语音设计 / CustomVoice 内置音色），输出 WAV 音频文件"
 input_type = "text"
 output_type = "audio"

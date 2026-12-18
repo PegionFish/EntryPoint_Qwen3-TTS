@@ -103,6 +103,13 @@ _CAP_VARIANT_DIRS: dict[str, list[str]] = {
     ],
 }
 
+# 能力 → 可显式请求的模型变体 id（module.toml [[models]]；与 MODEL_DIR_MAP 对应）
+_CAP_MODEL_IDS: dict[str, tuple[str, ...]] = {
+    "synthesize": ("1.7b", "0.6b", "tts-voice-design", "tts-custom-voice"),
+    "clone_voice": ("tts-base-clone",),
+    "custom_voice": ("1.7b", "0.6b", "tts-custom-voice"),
+}
+
 # 语言枚举：auto + 10 种正名（模型卡 Supported Languages；
 # 底层 codec_language_id 还含 beijing_dialect/sichuan_dialect，随 speaker 自动方言化，
 # 不在用户可选枚举中）。契约值均为小写，传输给模型时转规范正名。
@@ -162,8 +169,86 @@ class _EpProgress:
 # ---------------------------------------------------------------------------
 _model: Any = None
 _model_dir: Optional[str] = None
+_loaded_model_id: Optional[str] = None
+_loaded_model_explicit: bool = False  # 当前模型是否由请求级 params.model 显式选中
 _engine: str = "none"  # "qwen3-tts" | "edge-tts" | "none"
 _load_error: Optional[str] = None
+
+# 有效后端自描述（ADAPTER_API.md §2.2.2）：记录**实际**设备/精度，非请求值
+_actual_device: Optional[str] = None
+_actual_dtype: Optional[str] = None
+_degraded_warned = False
+
+
+def _probe_device(model: Any) -> Optional[str]:
+    """从已加载模型读张量**实际**所在设备；读不到返回 None。"""
+    try:
+        for holder in (model, getattr(model, "model", None)):
+            if holder is None:
+                continue
+            params = getattr(holder, "parameters", None)
+            if params is None:
+                continue
+            return str(next(params()).device)
+    except Exception:  # noqa: BLE001 - 探测失败不影响推理，回退加载时记录值
+        return None
+    return None
+
+
+def _probe_dtype(model: Any) -> Optional[str]:
+    """从已加载模型读张量**实际** dtype；读不到返回 None。"""
+    try:
+        for holder in (model, getattr(model, "model", None)):
+            if holder is None:
+                continue
+            params = getattr(holder, "parameters", None)
+            if params is None:
+                continue
+            return str(next(params()).dtype).replace("torch.", "")
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _requested_device() -> str:
+    """请求设备：EP_DEVICE 形如 "cuda:0"/"cpu"；裸后端名回退 EP_BACKEND。"""
+    dev = str(DEVICE or "").strip().lower()
+    if dev.startswith(("cuda", "rocm", "hip", "cpu")):
+        return dev
+    if BACKEND in ("cuda", "rocm", "hip"):
+        try:
+            idx = int(os.environ.get("EP_DEVICE_INDEX", "") or 0)
+        except ValueError:
+            idx = 0
+        return f"cuda:{idx}"
+    return "cpu"
+
+
+def _is_gpu(device: Optional[str]) -> bool:
+    return bool(device) and str(device).split(":")[0] in ("cuda", "rocm", "hip", "gpu")
+
+
+def _backend_report() -> dict:
+    """torch 系「有效后端」自描述（§2.2.2）：报告实际设备；非本地引擎（edge-tts）按未知处理。"""
+    global _degraded_warned
+    requested = _requested_device()
+    loaded = _engine == "qwen3-tts" and _model is not None
+    actual = _actual_device if loaded else None
+    compute = _actual_dtype if loaded else None
+    degraded = bool(actual) and _is_gpu(requested) and not _is_gpu(actual)
+    reason = ""
+    if degraded:
+        reason = f"请求 {requested} 但实际运行在 {actual}（dtype={compute or '未知'}）"
+        if not _degraded_warned:
+            _degraded_warned = True
+            logger.warning("后端静默降级：%s", reason)
+    return {
+        "device": actual,
+        "requested_device": requested,
+        "compute_type": compute,
+        "degraded": degraded,
+        "degraded_reason": reason,
+    }
 
 # 1.7B/0.6B CustomVoice 变体支持的音色（模型卡 Speakers 表；
 # 底层 spk_id 键全小写，串行端保留模型卡首字母大写名）
@@ -176,6 +261,23 @@ _SPEAKER_LIT = ", ".join(_SPEAKERS)
 
 class CapabilityMismatchError(Exception):
     """已加载模型不含该能力所需模型类型（提示切换变体）。"""
+
+
+class ModelVariantError(Exception):
+    """请求级 params.model 校验/解析失败（按现有错误契约返回）。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        error_code: str,
+        message: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.message = message
+        self.detail = detail
 
 
 class _AsyncLoadLock:
@@ -301,6 +403,118 @@ def _resolve_capability_dir(cap: str) -> Optional[Path]:
     return None
 
 
+def _variant_id_for_path(path: Optional[Path]) -> Optional[str]:
+    """目录 → 模型变体 id（用于默认自动选型时上报实际变体）。"""
+    if path is None:
+        return None
+    p = Path(path)
+    if p == MODEL_DIR:
+        return MODEL_ID
+    for model_id, target_dir in MODEL_DIR_MAP.items():
+        if p == MODEL_DIR / target_dir or p.name == target_dir:
+            return model_id
+    return None
+
+
+def _current_model_id() -> Optional[str]:
+    """当前已加载变体 id；未加载（或仅 edge-tts 降级）返回 None。"""
+    if _loaded_model_id:
+        return _loaded_model_id
+    if _engine == "qwen3-tts":
+        if _model_dir:
+            inferred = _variant_id_for_path(Path(_model_dir))
+            if inferred:
+                return inferred
+        return MODEL_ID
+    return None
+
+
+def _validate_model_override(model_id: str, cap: str) -> None:
+    """校验显式 model 是否为 module.toml 声明且服务当前能力的变体 id。"""
+    if model_id not in MODEL_DIR_MAP:
+        raise ModelVariantError(
+            400,
+            "INVALID_PARAM",
+            f"未知模型变体 {model_id!r}；可用变体：{', '.join(MODEL_DIR_MAP)}",
+            f"capability={cap}",
+        )
+    allowed = _CAP_MODEL_IDS.get(cap, ())
+    if model_id not in allowed:
+        raise ModelVariantError(
+            400,
+            "INVALID_PARAM",
+            f"模型变体 {model_id!r} 不服务 capability {cap!r}；"
+            f"该能力可用变体：{', '.join(allowed) or '<无>'}",
+            f"model={model_id}",
+        )
+
+
+def _explicit_variant_problem(path: Path, required_types: tuple[str, ...]) -> tuple[str, str]:
+    """检查显式变体目录；返回 (状态, 说明)。状态: ok / missing / type / config。"""
+    if not path.is_dir():
+        return "missing", f"目录不存在: {path}"
+    if not (path / "config.json").is_file():
+        return "missing", f"缺少 config.json: {path}"
+    model_type = _probe_model_type(path)
+    if not model_type:
+        return "config", f"config.json 无法解析 tts_model_type: {path}"
+    if model_type not in required_types:
+        return "type", (
+            f"tts_model_type={model_type!r} 不满足 {required_types} ({path})"
+        )
+    return "ok", ""
+
+
+def _resolve_explicit_model_dir(model_id: str, cap: str) -> Path:
+    """解析显式 model 的权重目录：EP_MODELS_ROOT/<target_dir> 优先，仅激活变体回退激活目录。"""
+    _validate_model_override(model_id, cap)
+    required = _CAP_REQUIRED_TYPES.get(cap, ())
+    target_dir = MODEL_DIR_MAP[model_id]
+    attempts: list[str] = []
+    saw_type_mismatch = False
+
+    if MODELS_ROOT is not None:
+        root_candidate = MODELS_ROOT / target_dir
+        status, why = _explicit_variant_problem(root_candidate, required)
+        if status == "ok":
+            return root_candidate
+        saw_type_mismatch = saw_type_mismatch or status == "type"
+        attempts.append(f"EP_MODELS_ROOT/{target_dir}: {why}")
+    else:
+        attempts.append("EP_MODELS_ROOT 未设置")
+
+    if model_id == MODEL_ID:
+        active = _resolve_active_model_path()
+        if active is None:
+            attempts.append(f"激活变体目录不存在 (MODEL_DIR={MODEL_DIR}, MODEL_ID={MODEL_ID})")
+        elif active != MODEL_DIR and active.name != target_dir:
+            attempts.append(f"激活目录 {active} 与目标目录 {target_dir} 不匹配")
+        else:
+            status, why = _explicit_variant_problem(active, required)
+            if status == "ok":
+                return active
+            saw_type_mismatch = saw_type_mismatch or status == "type"
+            attempts.append(f"激活目录 {active}: {why}")
+    else:
+        attempts.append(f"请求变体 {model_id!r} 不是激活变体 {MODEL_ID!r}，不回退 EP_MODEL_DIR")
+
+    detail = "; ".join(attempts)
+    if saw_type_mismatch:
+        raise ModelVariantError(
+            400,
+            "INVALID_PARAM",
+            f"模型变体 {model_id!r} 的实际配置类型不满足 capability {cap!r}（需要 {required}）",
+            detail,
+        )
+    raise ModelVariantError(
+        503,
+        "MODEL_NOT_LOADED",
+        f"模型变体 {model_id!r} 权重未安装或不完整（capability={cap}，期望目录 {target_dir}）；"
+        "请经模型管理器本地导入或下载后重试",
+        detail,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 模型加载
 # ---------------------------------------------------------------------------
@@ -314,7 +528,8 @@ def _qwen_model_type(model: Any) -> str:
 
 def _load_qwen3_tts(model_path: Path) -> bool:
     """加载 Qwen3-TTS 模型（官方 qwen-tts 库），成功返回 True。"""
-    global _model, _engine, _load_error, _model_dir
+    global _model, _engine, _load_error, _model_dir, _loaded_model_id
+    global _actual_device, _actual_dtype
 
     try:
         import torch
@@ -343,8 +558,12 @@ def _load_qwen3_tts(model_path: Path) -> bool:
             dtype=dtype,
         )
         _model_dir = str(model_path)
+        _loaded_model_id = _variant_id_for_path(Path(model_path))
         _engine = "qwen3-tts"
         _load_error = None
+        # 记录**实际**设备/精度（优先读张量，回退加载时请求值）—— /info 据此报告
+        _actual_device = _probe_device(_model) or device_map
+        _actual_dtype = _probe_dtype(_model) or str(dtype).replace("torch.", "")
         logger.info(
             "Qwen3-TTS 模型加载完成 (device_map=%s, type=%s)",
             device_map, _qwen_model_type(_model),
@@ -355,6 +574,10 @@ def _load_qwen3_tts(model_path: Path) -> bool:
         _load_error = f"Qwen3-TTS 加载失败: {exc}"
         logger.warning("%s", _load_error)
         _model = None
+        _model_dir = None
+        _loaded_model_id = None
+        _actual_device = None
+        _actual_dtype = None
         return False
 
 
@@ -363,7 +586,7 @@ async def _ensure_capability_model(cap: str) -> Optional[str]:
 
     返回 None 表示就绪，否则返回可直接透传给用户的可执行错误信息。
     """
-    global _engine
+    global _engine, _loaded_model_explicit
 
     if _engine == "none":
         return f"无可用合成引擎: {_load_error or '未知错误'}"
@@ -375,7 +598,10 @@ async def _ensure_capability_model(cap: str) -> Optional[str]:
 
     target = _resolve_active_model_path()
     if _model is not None and target is not None:
-        if _qwen_model_type(_model) in _CAP_REQUIRED_TYPES.get(cap, ()):
+        if _qwen_model_type(_model) in _CAP_REQUIRED_TYPES.get(cap, ()) and (
+            not _loaded_model_explicit or _model_dir == str(target)
+        ):
+            _loaded_model_explicit = False
             return None
     if target is None:
         target = _resolve_capability_dir(cap)
@@ -389,18 +615,111 @@ async def _ensure_capability_model(cap: str) -> Optional[str]:
         )
 
     if _model_dir == str(target) and _model is not None:
+        _loaded_model_explicit = False
         return None
 
     async with _load_lock:
         if _model_dir == str(target) and _model is not None:
+            _loaded_model_explicit = False
             return None
         logger.info("能力「%s」需要 %s，切换加载 %s", cap, _probe_model_type(target), target)
+        _loaded_model_explicit = False
         ok = await asyncio.get_event_loop().run_in_executor(
             None, _load_qwen3_tts, target
         )
         if not ok:
             return _load_error or "模型加载失败"
     return None
+
+
+def _release_model_cache() -> None:
+    """释放旧模型引用后尽力回收内存/显存（失败不影响切换错误上报）。"""
+    try:
+        import gc
+
+        gc.collect()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _ensure_explicit_model(model_id: str, cap: str) -> Optional[str]:
+    """确保显式请求的模型变体已加载；失败返回可直接上报的加载错误信息。
+
+    未知变体 / 不服务当前 capability / 实际配置类型不符抛 ModelVariantError；
+    权重缺失或不完整抛 ModelVariantError(503)。同目录复用不重载。
+    """
+    global _model, _model_dir, _loaded_model_id, _loaded_model_explicit, _load_error
+
+    target = _resolve_explicit_model_dir(model_id, cap)
+    required = _CAP_REQUIRED_TYPES.get(cap, ())
+
+    if (
+        _model is not None
+        and _model_dir == str(target)
+        and _qwen_model_type(_model) in required
+    ):
+        _loaded_model_id = model_id
+        _loaded_model_explicit = True
+        return None
+
+    async with _load_lock:
+        if (
+            _model is not None
+            and _model_dir == str(target)
+            and _qwen_model_type(_model) in required
+        ):
+            _loaded_model_id = model_id
+            _loaded_model_explicit = True
+            return None
+
+        logger.info(
+            "请求指定模型变体「%s」（capability=%s），切换加载 %s（当前 %s）",
+            model_id, cap, target, _loaded_model_id or MODEL_ID,
+        )
+        _loaded_model_explicit = True
+        if _model is not None or _model_dir is not None:
+            logger.info(
+                "释放已加载模型变体 %s (%s)",
+                _loaded_model_id or MODEL_ID, _model_dir or "<unknown>",
+            )
+            _model = None
+            _model_dir = None
+            _loaded_model_id = None
+            _load_error = None
+            _release_model_cache()
+
+        ok = await asyncio.get_event_loop().run_in_executor(
+            None, _load_qwen3_tts, target
+        )
+        if not ok:
+            _loaded_model_id = None
+            return _load_error or "模型加载失败"
+
+        loaded_type = _qwen_model_type(_model)
+        if loaded_type and loaded_type not in required:
+            err_msg = (
+                f"模型变体 {model_id!r} 加载后类型 {loaded_type!r} "
+                f"不满足 capability {cap!r}（需要 {required}）"
+            )
+            logger.error("%s", err_msg)
+            _model = None
+            _model_dir = None
+            _loaded_model_id = None
+            _load_error = err_msg
+            _release_model_cache()
+            raise ModelVariantError(400, "INVALID_PARAM", err_msg, f"target={target}")
+
+        _loaded_model_id = model_id
+        _loaded_model_explicit = True
+        logger.info("模型变体切换完成: %s（capability=%s, dir=%s）", model_id, cap, target)
+        return None
 
 
 def _check_edge_tts() -> bool:
@@ -485,12 +804,16 @@ def _sync_generate(
     text: str,
     params: dict,
     output_path: Path,
+    model: Any = None,
 ) -> tuple[float, int]:
     """同步推理分派：按能力 + 已加载模型类型选 generate_* 出口。
 
     校准依赖 _ensure_capability_model 已完成；类型不匹配抛 CapabilityMismatchError。
     """
-    model_type = _qwen_model_type(_model)
+    # 请求级快照：调用方传入确保阶段捕获的模型对象，避免切换变体期间误用新模型。
+    if model is None:
+        model = _model
+    model_type = _qwen_model_type(model)
     language = str(params.get("__language", "Auto"))
     speed = float(params.get("speed", 1.0))
 
@@ -500,7 +823,7 @@ def _sync_generate(
         )
 
     if cap == "clone_voice":
-        generate = getattr(_model, "generate_voice_clone", None)
+        generate = getattr(model, "generate_voice_clone", None)
         ref_text = str(params.get("ref_text", "") or "").strip()
         kwargs = {
             "text": text,
@@ -522,7 +845,7 @@ def _sync_generate(
     if cap == "custom_voice":
         speaker = params["__speaker"]
         instruct = str(params.get("instruct", "") or "").strip()
-        generate = getattr(_model, "generate_custom_voice", None)
+        generate = getattr(model, "generate_custom_voice", None)
         kwargs = {
             "text": text,
             "speaker": speaker,
@@ -542,7 +865,7 @@ def _sync_generate(
     # cap == "synthesize"：voice_design → generate_voice_design；custom_voice → 兼容旧调用
     instruct = str(params.get("instruct", "") or "").strip()
     if model_type == "voice_design":
-        generate = getattr(_model, "generate_voice_design", None)
+        generate = getattr(model, "generate_voice_design", None)
         if generate is None:
             raise CapabilityMismatchError("qwen-tts 库未提供 generate_voice_design")
         kwargs = {"text": text, "language": language, "instruct": instruct}
@@ -555,7 +878,7 @@ def _sync_generate(
         return _write_result_wav(generate(**kwargs), output_path)
 
     speaker = params.get("__speaker")
-    generate = getattr(_model, "generate_custom_voice", None)
+    generate = getattr(model, "generate_custom_voice", None)
     kwargs = {
         "text": text,
         "speaker": speaker,
@@ -751,9 +1074,6 @@ async def _predict(
     cap: str,
 ):
     """/predict/<cap> 通用实现：入参解析 → 能力模型就位 → 合成 → 契约响应。"""
-    if _engine == "none":
-        return _error(503, "MODEL_NOT_LOADED", f"无可用合成引擎: {_load_error or '未知错误'}")
-
     params, text = await _extract_request(request, file, params_form)
     if params is None:
         err = json.loads(text or "{}")
@@ -766,6 +1086,26 @@ async def _predict(
         )
     if len(text) > 5000:
         return _error(400, "INVALID_INPUT", f"文本超长（{len(text)} > 5000 字符）")
+
+    # ---- 请求级模型变体（params.model；缺省/空串/null → 激活变体既有行为） ----
+    raw_model = params.get("model")
+    model_override: Optional[str] = None
+    if raw_model is not None:
+        if not isinstance(raw_model, str):
+            return _error(
+                400, "INVALID_PARAM",
+                "params.model 必须为字符串（或省略/空串/null）",
+            )
+        stripped_model = raw_model.strip()
+        if stripped_model:
+            model_override = stripped_model
+    if model_override is not None:
+        try:
+            _validate_model_override(model_override, cap)
+        except ModelVariantError as exc:
+            return _error(exc.status_code, exc.error_code, exc.message, exc.detail)
+    elif _engine == "none":
+        return _error(503, "MODEL_NOT_LOADED", f"无可用合成引擎: {_load_error or '未知错误'}")
 
     # ---- 公共参数（共享契约字段） ----
     voice: str = str(params.get("voice", "default"))
@@ -830,24 +1170,37 @@ async def _predict(
     progress = _EpProgress()
     fallback_note: Optional[str] = None
     sr = sample_rate
+    model_snapshot: Any = None
+    actual_model_id: Optional[str] = None
+    engine_snapshot: Optional[str] = None
     try:
-        if inference_cap == "synthesize" and _engine == "edge-tts":
+        if inference_cap == "synthesize" and _engine == "edge-tts" and model_override is None:
             # 旧行为：仅 synthesize 支持 edge-tts 在线降级
             duration = await _synthesize_edge_tts(text, voice, sample_rate, output_path)
+            engine_snapshot = "edge-tts"
         else:
-            err = await _ensure_capability_model(inference_cap)
+            try:
+                if model_override is not None:
+                    err = await _ensure_explicit_model(model_override, inference_cap)
+                else:
+                    err = await _ensure_capability_model(inference_cap)
+            except ModelVariantError as exc:
+                return _error(exc.status_code, exc.error_code, exc.message, exc.detail)
             if err is not None:
                 return _error(503, "MODEL_NOT_LOADED", err)
+            model_snapshot = _model
+            engine_snapshot = _engine
+            actual_model_id = model_override or _current_model_id() or MODEL_ID
             progress.report(40, f"generate {inference_cap} ({len(text)} chars)")
             try:
                 duration, sr = await asyncio.get_event_loop().run_in_executor(
                     None, _sync_generate,
-                    inference_cap, text, params, output_path,
+                    inference_cap, text, params, output_path, model_snapshot,
                 )
             except CapabilityMismatchError as cm_exc:
                 # 契约回退：clone_voice 失败/模型异常 → 降级 synthesize（VoiceDesign/
                 # CustomVoice 模型）重试并提示；Base 模型上二者皆不可则明确报错
-                if inference_cap == "clone_voice" and _qwen_model_type(_model) in _CAP_REQUIRED_TYPES.get("synthesize", ()):
+                if inference_cap == "clone_voice" and _qwen_model_type(model_snapshot) in _CAP_REQUIRED_TYPES.get("synthesize", ()):
                     logger.warning("clone_voice 能力回退 synthesize：%s", cm_exc)
                     fallback_note = f"clone_voice 不可用（{cm_exc}），已回退 synthesize"
                     params.pop("__ref_audio", None)
@@ -855,7 +1208,7 @@ async def _predict(
                     params["instruct"] = str(params.get("instruct", "") or "").strip()
                     duration, sr = await asyncio.get_event_loop().run_in_executor(
                         None, _sync_generate,
-                        "synthesize", text, params, output_path,
+                        "synthesize", text, params, output_path, model_snapshot,
                     )
                 elif inference_cap == "clone_voice":
                     return _error(
@@ -879,12 +1232,13 @@ async def _predict(
         progress.report(100, f"{cap} done")
         elapsed = round(time.time() - t0, 3)
         metadata: dict[str, Any] = {
-            "engine": _engine,
+            "engine": engine_snapshot or _engine,
+            "model": actual_model_id,
             "capability": inference_cap,
             "sample_rate": sr,
             "duration_secs": round(duration, 3),
             "language": language,
-            "model_type": _qwen_model_type(_model) if _engine == "qwen3-tts" else "edge-tts",
+            "model_type": _qwen_model_type(model_snapshot) if model_snapshot is not None else "edge-tts",
         }
         if cap == "synthesize":
             metadata["voice"] = voice
@@ -932,7 +1286,7 @@ async def health():
     return {
         "status": "ok" if _engine != "none" else "degraded",
         "engine": _engine,
-        "model_id": MODEL_ID,
+        "model_id": _current_model_id() or MODEL_ID,
         "model_type": _qwen_model_type(_model) if _engine == "qwen3-tts" else None,
         "device": DEVICE,
         "backend": BACKEND,
@@ -946,12 +1300,12 @@ async def info():
         "name": "Qwen3-TTS 语音合成",
         "version": "1.1.0",
         "engine": _engine,
-        "model_id": MODEL_ID,
-        "model_dir": str(MODEL_DIR),
+        "model_id": _current_model_id() or MODEL_ID,
+        "model_dir": _model_dir or str(MODEL_DIR),
         "models_root": str(MODELS_ROOT or MODEL_DIR),
-        "device": DEVICE,
         "backend": BACKEND,
         "workspace": str(WORKSPACE),
+        **_backend_report(),
         "capabilities": ["synthesize", "clone_voice", "custom_voice"],
         "languages": ["auto", *_SUPPORTED_LANGUAGES],
         "speakers": list(_SPEAKERS),
